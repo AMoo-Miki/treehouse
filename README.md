@@ -160,6 +160,7 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
 - **Self-healing get** - `treehouse get` prunes stale git worktree bookkeeping (e.g. left behind by a crashed or forcibly removed worktree) before adding a new worktree, so a leftover registration never wedges the pool with a "missing but already registered worktree" error.
   This includes the registration an interrupted `git worktree add` leaves locked, which a plain `git worktree prune` skips; a worktree you locked yourself is never touched.
   If creating the worktree fails, `get` also removes the partial slot directory it just created, so the same slot name is not permanently poisoned.
+  An unregistered numeric slot is reclaimed only when it is a verified-empty ordinary directory. Non-empty, unreadable, symlinked, or otherwise unexpected paths are preserved with an actionable warning while allocation continues at the next numeric slot.
 
 ## CLI Reference
 
