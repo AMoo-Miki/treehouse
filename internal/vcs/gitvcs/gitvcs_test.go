@@ -868,8 +868,12 @@ func TestPruneWorktreeAtClearsInterruptedCreationLock(t *testing.T) {
 			if err != nil {
 				t.Fatalf("git worktree list failed: %v\n%s", err, out)
 			}
-			if got := strings.Contains(string(out), wtPath); got == tt.wantCleared {
-				t.Fatalf("registration cleared=%v, want cleared=%v; list:\n%s", !got, tt.wantCleared, out)
+			registered := strings.Contains(
+				strings.ReplaceAll(string(out), `\`, "/"),
+				filepath.ToSlash(wtPath),
+			)
+			if cleared := !registered; cleared != tt.wantCleared {
+				t.Fatalf("registration cleared=%v, want cleared=%v; list:\n%s", cleared, tt.wantCleared, out)
 			}
 		})
 	}
