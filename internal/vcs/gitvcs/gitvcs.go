@@ -159,6 +159,14 @@ func GetRemoteURL(repoRoot string) (string, error) {
 	return runGit(repoRoot, "remote", "get-url", "origin")
 }
 
+// ResolveRevision resolves revision to one immutable commit ID.
+func ResolveRevision(repoRoot, revision string) (string, error) {
+	if strings.TrimSpace(revision) == "" {
+		return "", fmt.Errorf("revision cannot be empty")
+	}
+	return runGit(repoRoot, "rev-parse", "--verify", "--end-of-options", revision+"^{commit}")
+}
+
 func refExists(repoRoot, ref string) bool {
 	_, err := runGit(repoRoot, "rev-parse", "--verify", ref)
 	return err == nil
@@ -168,6 +176,9 @@ func refExists(repoRoot, ref string) bool {
 // further ahead. If they have diverged (neither is an ancestor of the other),
 // it prefers origin. Falls back to whichever ref exists.
 func branchRef(repoRoot, branch string) string {
+	if isCommitID(branch) {
+		return branch
+	}
 	local := "refs/heads/" + branch
 	remote := remoteTrackingRef("origin", branch)
 	hasLocal := refExists(repoRoot, local)
@@ -333,6 +344,15 @@ func ResetWorktree(worktreePath, branch string) error {
 	return ResetWorktreeToRef(worktreePath, ref, head, false)
 }
 
+// ResetWorktreeIfHead resets only when HEAD still equals expectedHead.
+func ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+	ref, err := resolveResetRef(worktreePath, branch)
+	if err != nil {
+		return err
+	}
+	return ResetWorktreeToRef(worktreePath, ref, expectedHead, false)
+}
+
 // ResetWorktreeToRef resets worktreePath to an already resolved commit.
 // expectedHead is the worktree HEAD recorded at check time.
 //
@@ -416,6 +436,11 @@ func resolveResetRef(worktreePath, branch string) (string, error) {
 
 func worktreeHead(worktreePath string) (string, error) {
 	return runGit(worktreePath, "rev-parse", "--verify", "HEAD^{commit}")
+}
+
+// WorktreeHead returns the worktree's immutable current commit ID.
+func WorktreeHead(worktreePath string) (string, error) {
+	return worktreeHead(worktreePath)
 }
 
 func gitPath(worktreePath, name string) (string, error) {
@@ -842,6 +867,9 @@ func (*Backend) GetDefaultBranch(repoRoot string) (string, error) {
 func (*Backend) CommonGitDir(dir string) (string, error)      { return CommonGitDir(dir) }
 func (*Backend) HasRemote(repoRoot, name string) bool         { return HasRemote(repoRoot, name) }
 func (*Backend) GetRemoteURL(repoRoot string) (string, error) { return GetRemoteURL(repoRoot) }
+func (*Backend) ResolveRevision(repoRoot, revision string) (string, error) {
+	return ResolveRevision(repoRoot, revision)
+}
 func (*Backend) AddWorktree(repoRoot, path, branch string) error {
 	return AddWorktree(repoRoot, path, branch)
 }
@@ -858,6 +886,12 @@ func (*Backend) RemoveCleanWorktree(repoRoot, path string) error {
 func (*Backend) Fetch(repoRoot string) error { return Fetch(repoRoot) }
 func (*Backend) ResetWorktree(worktreePath, branch string) error {
 	return ResetWorktree(worktreePath, branch)
+}
+func (*Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+	return ResetWorktreeIfHead(worktreePath, branch, expectedHead)
+}
+func (*Backend) WorktreeHead(worktreePath string) (string, error) {
+	return WorktreeHead(worktreePath)
 }
 func (*Backend) ResetWorktreeToRef(worktreePath, ref, expectedHead string, requireClean bool) error {
 	return ResetWorktreeToRef(worktreePath, ref, expectedHead, requireClean)

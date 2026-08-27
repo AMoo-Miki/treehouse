@@ -148,6 +148,8 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
   Pool state is a small on-disk file, written under a lock by each command.
 - **In-use detection** — treehouse scans running processes and short-lived owner reservations to determine which worktrees are in-use. Reservations are persisted only while `get`, `destroy`, and `prune` lifecycle work is running.
 - **Durable leases** - `treehouse get --lease` reserves a worktree as a persistent home without keeping a process inside it. Each acquisition gets an immutable random lease identity, and the lease is recorded in treehouse's own state. The worktree is never handed out by a later `get` and never removed by `prune` until you release it with `treehouse return`. Unlike process-based in-use detection, a lease survives with zero processes running inside the worktree.
+- **Exact-base leases** - `treehouse get --lease --base <revision>` resolves the requested revision after the optional fetch, checks out that immutable commit, and reports it as `base_sha` in JSON output.
+- **Pool warming** - `treehouse warm --count <n>` creates only the slots needed to reach a target pool size, then returns every new slot to the available pool.
 - **State recovery** - treehouse writes pool state atomically via a temp file and replacement.
   If an existing state file is empty or truncated, treehouse warns, rebuilds entries from worktrees still on disk, and marks those entries leased until you verify them with `treehouse status`.
 - **Dirty detection** - treehouse treats tracked changes and untracked files as dirty, even when repository config hides untracked files from normal `git status` output.
@@ -166,6 +168,7 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
 | `treehouse`                | Get a worktree and open a subshell (alias for `get`) |
 | `treehouse get`            | Acquire a worktree from the pool                     |
 | `treehouse get --lease`    | Durably lease a worktree without a subshell; print its path |
+| `treehouse warm`           | Pre-create reusable worktrees up to a target pool size |
 | `treehouse enter <name>`   | Open a subshell in an existing worktree by name (the number from `status`), even if it is in use; pool state is left untouched |
 | `treehouse status`         | Show pool status (highlights leased and current worktrees) |
 | `treehouse return [path]`  | Release any lease and return a worktree only after verifying foreign processes stopped |
@@ -182,12 +185,17 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
 | --------- | --------- | --------------------------------- |
 | `get`     | `--lease` | Durably lease the worktree without opening a subshell; print only its path to stdout |
 | `get`     | `--lease-holder` | Optional label recorded as the lease holder (defaults to `$TREEHOUSE_LEASE_HOLDER`) |
-| `get`     | `--json` | Print `path`, `lease_id`, `lease_holder`, and `leased_at` as JSON (requires `--lease`) |
+| `get`     | `--json` | Print lease metadata, including `base_sha` when `--base` is used (requires `--lease`) |
+| `get`     | `--base` | Resolve an exact acquisition revision after fetching (requires `--lease`) |
+| `get`     | `--no-fetch` | Use only existing local refs and objects |
+| `warm`    | `--count` | Ensure the pool contains at least this many managed worktrees (default 5) |
+| `warm`    | `--no-fetch` | Create missing slots without fetching origin |
 | `enter`   | `--print-path` | Print only the worktree's absolute path to stdout instead of opening a subshell (for `cd "$(treehouse enter --print-path 1)"`) |
 | `status`  | `--json` | Print worktree status and lease metadata as JSON |
 | `return`  | `--force` | Clean, reset, and return without prompting |
 | `return`  | `--if-lease-id` | Return only if the current lease has the expected per-acquisition identity |
 | `return`  | `--if-lease-holder` | Return only if the current lease has the expected holder |
+| `return`  | `--if-head` | Return only if the worktree still has the expected commit (requires `--if-lease-id`) |
 | `prune`   | `--yes`   | Delete listed prune candidates instead of doing a dry run |
 | `prune`   | `--all`   | Sweep every managed pool under the user-level treehouse root |
 | `prune`   | `--global` | Alias for `--all` |
@@ -225,14 +233,23 @@ treehouse get --lease --lease-holder automation-A --json
 # {"path":"...","lease_id":"...","lease_holder":"automation-A","leased_at":"..."}
 ```
 
+Pin an automated task to an exact, already reviewed input commit with `--base`.
+Treehouse resolves the revision after fetching and returns the immutable commit as `base_sha`:
+
+```sh
+treehouse get --lease --lease-holder automation-A \
+  --base "$candidate_sha" --json
+# {"path":"...","lease_id":"...","lease_holder":"automation-A","leased_at":"...","base_sha":"..."}
+```
+
 Callers that already fetched the required refs can avoid another network operation with `--no-fetch`:
 
 ```sh
 git fetch origin main refs/pull/123/head
-treehouse get --lease --no-fetch --json
+treehouse get --lease --base "$candidate_sha" --no-fetch --json
 ```
 
-With `--no-fetch`, Treehouse resets or creates the worktree from existing local refs and never contacts `origin`. The caller is responsible for ensuring those refs and objects are current.
+With `--no-fetch`, Treehouse resolves `--base`, then resets or creates the worktree, using existing local refs and objects without contacting `origin`. The caller is responsible for making the requested commit available first.
 
 `treehouse status --json` returns an array with `name`, `path`, `status`, `flavor`, `lease_id`, `lease_holder`, `leased_at`, and `processes`. `flavor` is the backend the worktree's own marker identifies (`"git"` or `"jj"`) and is omitted when no marker is found. Non-leased entries use empty lease strings and a `null` timestamp. State files written before lease identities remain readable; their existing leases have an empty `lease_id` until released and acquired again.
 
@@ -246,12 +263,23 @@ For retry-safe automation, condition the return on the identity from allocation 
 treehouse return --force \
   --if-lease-id "$lease_id" \
   --if-lease-holder "$lease_holder" \
+  --if-head "$result_sha" \
   "$path"
 ```
 
-Treehouse compares supplied conditions while holding the pool state lock. A missing lease or mismatch exits nonzero before process termination, worktree reset, or state clearing. The same lock fences a matching return through the final clear, so the identity succeeds once and cannot release a later acquisition of the same path. `--if-lease-holder` is optional; use `--if-lease-id` for ABA protection when a holder may be reused.
+Treehouse compares lease conditions while holding the pool state lock. A missing lease or mismatch exits nonzero before process termination, worktree reset, or state clearing. When `--if-head` is supplied, the final reset also atomically refuses a changed commit, so work committed after the caller recorded `result_sha` is preserved with the lease. The same state lock fences a matching return through the final clear, so the identity succeeds once and cannot release a later acquisition of the same path. `--if-lease-holder` is optional; use `--if-lease-id` for ABA protection when a holder may be reused.
 
-For backward compatibility, `treehouse return <path>` without either condition keeps its original unconditional path-only behavior. Existing path-only scripts and `treehouse get --lease` stdout are unchanged.
+For backward compatibility, `treehouse return <path>` without conditions keeps its original unconditional path-only behavior. Existing path-only scripts and `treehouse get --lease` stdout are unchanged.
+
+### Warming a fixed pool
+
+Pre-create a reusable five-slot pool before dispatching parallel work:
+
+```sh
+treehouse warm --count 5
+```
+
+Existing managed slots count toward the target. Missing slots are created one at a time and returned without retaining their temporary leases. Repeating the command at the same count is a no-op. The count cannot exceed `max_trees`.
 
 ### Recovering a damaged pool state file
 
