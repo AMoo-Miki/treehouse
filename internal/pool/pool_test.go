@@ -2188,6 +2188,67 @@ func TestAcquireLease_ConcurrentAcquiresNeverDoubleLease(t *testing.T) {
 	}
 }
 
+func TestWarmCreatesOnlyMissingSlotsAndReturnsThemAvailable(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+
+	created, err := Warm(repoDir, poolDir, 3, 3, nil, AcquireOptions{SkipFetch: true})
+	if err != nil {
+		t.Fatalf("Warm failed: %v", err)
+	}
+	if len(created) != 3 {
+		t.Fatalf("Warm created %d worktrees, want 3", len(created))
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 3 {
+		t.Fatalf("warm pool contains %d worktrees, want 3", len(state.Worktrees))
+	}
+	for _, wt := range state.Worktrees {
+		if wt.Leased || wt.OwnerPID != 0 {
+			t.Fatalf("warmed worktree retained a reservation: %#v", wt)
+		}
+	}
+
+	created, err = Warm(repoDir, poolDir, 3, 3, nil, AcquireOptions{SkipFetch: true})
+	if err != nil {
+		t.Fatalf("repeated Warm failed: %v", err)
+	}
+	if len(created) != 0 {
+		t.Fatalf("repeated Warm created %d worktrees, want 0", len(created))
+	}
+
+	if _, err := Warm(repoDir, poolDir, 3, 4, nil, AcquireOptions{SkipFetch: true}); err == nil {
+		t.Fatal("Warm accepted a target above max_trees")
+	}
+}
+
+func TestConcurrentWarmDoesNotGrowPastTarget(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	errs := make(chan error, 2)
+
+	for range 2 {
+		go func() {
+			_, err := Warm(repoDir, poolDir, 6, 3, nil, AcquireOptions{SkipFetch: true})
+			errs <- err
+		}()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Warm failed: %v", err)
+		}
+	}
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 3 {
+		t.Fatalf("concurrent Warm grew pool to %d worktrees, want exactly 3", len(state.Worktrees))
+	}
+}
+
 func TestReleaseConditional_ConcurrentIdentityReleasesExactlyOnce(t *testing.T) {
 	repoDir, poolDir := setupLocalRepo(t)
 	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "automation-A")
@@ -2248,6 +2309,45 @@ func TestReleaseConditional_ConcurrentIdentityReleasesExactlyOnce(t *testing.T) 
 	}
 	if len(state.Worktrees) != 1 || state.Worktrees[0].Leased {
 		t.Fatalf("expected lease released exactly once, got %#v", state.Worktrees)
+	}
+}
+
+func TestReleaseConditional_HeadChangeDuringPreparationRefusesReset(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+	preconditions := ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		ExpectedHead:    &expectedHead,
+	}
+
+	err = ReleaseConditional(poolDir, lease.Path, preconditions, func() error {
+		if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("result\n"), 0o644); err != nil {
+			return err
+		}
+		runGit(t, lease.Path, "add", "result.txt")
+		runGit(t, lease.Path, "commit", "-m", "result")
+		return nil
+	})
+	if !errors.Is(err, ErrHeadPreconditionFailed) {
+		t.Fatalf("ReleaseConditional error = %v, want head precondition failure", err)
+	}
+	resultHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+	if resultHead == expectedHead {
+		t.Fatal("test preparation did not change HEAD")
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+		t.Fatalf("failed head precondition did not preserve lease: %#v", state.Worktrees)
+	}
+	if _, err := os.Stat(filepath.Join(lease.Path, "result.txt")); err != nil {
+		t.Fatalf("failed head precondition discarded result: %v", err)
 	}
 }
 

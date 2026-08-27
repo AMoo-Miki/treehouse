@@ -160,6 +160,22 @@ func (*Backend) GetRemoteURL(repoRoot string) (string, error) {
 	return "", fmt.Errorf("no origin remote")
 }
 
+// ResolveRevision resolves revision to exactly one immutable commit ID.
+func (*Backend) ResolveRevision(repoRoot, revision string) (string, error) {
+	if strings.TrimSpace(revision) == "" {
+		return "", fmt.Errorf("revision cannot be empty")
+	}
+	out, err := runJJ(repoRoot, "log", "-r", revision, "--no-graph", "-T", `commit_id ++ "\n"`)
+	if err != nil {
+		return "", err
+	}
+	commits := strings.Fields(out)
+	if len(commits) != 1 || !isCommitID(commits[0]) {
+		return "", fmt.Errorf("revision %q must resolve to exactly one commit", revision)
+	}
+	return commits[0], nil
+}
+
 // AddWorktree creates a jj workspace at path based on branch. The workspace
 // name is a collision-free digest of the absolute path, so a stale
 // registration under that name can only have been left by a previous
@@ -310,6 +326,15 @@ func (b *Backend) ResetWorktree(worktreePath, branch string) error {
 	return b.ResetWorktreeToRef(worktreePath, ref, head, false)
 }
 
+// ResetWorktreeIfHead resets only when the working-copy commit still equals expectedHead.
+func (b *Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+	ref, err := resolveResetRef(worktreePath, branch)
+	if err != nil {
+		return err
+	}
+	return b.ResetWorktreeToRef(worktreePath, ref, expectedHead, false)
+}
+
 // ResetWorktreeToRef resets worktreePath to an already resolved commit.
 // expectedHead is the working-copy commit recorded at check time.
 //
@@ -445,6 +470,11 @@ func worktreeHead(worktreePath string) (string, error) {
 	return target, nil
 }
 
+// WorktreeHead returns the workspace's immutable current working-copy commit ID.
+func (*Backend) WorktreeHead(worktreePath string) (string, error) {
+	return worktreeHead(worktreePath)
+}
+
 // IsWorktreeSafeToReset reports whether worktreePath can be reset to branch
 // without discarding committed work and returns the immutable reset target and
 // the working-copy commit recorded at check time. Callers must pass both to
@@ -517,6 +547,9 @@ func (*Backend) IsDirty(worktreePath string) (bool, error) {
 // of the local bookmark or its origin counterpart is further ahead, matching
 // the git backend's freshest-wins behavior. On divergence origin wins.
 func branchRef(dir, branch string) (string, error) {
+	if isCommitID(branch) {
+		return `commit_id("` + branch + `")`, nil
+	}
 	local := branch
 	remote := branch + "@origin"
 	hasLocal := revsetNonEmpty(dir, fmt.Sprintf("present(%s)", local))

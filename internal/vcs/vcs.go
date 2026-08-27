@@ -57,6 +57,8 @@ type Backend interface {
 	HasRemote(repoRoot, name string) bool
 	// GetRemoteURL returns the origin remote URL.
 	GetRemoteURL(repoRoot string) (string, error)
+	// ResolveRevision resolves a VCS revision to exactly one immutable commit ID.
+	ResolveRevision(repoRoot, revision string) (string, error)
 	// AddWorktree creates a new worktree at path based on branch.
 	AddWorktree(repoRoot, path, branch string) error
 	// PruneWorktrees clears bookkeeping for worktrees whose directories no
@@ -76,6 +78,10 @@ type Backend interface {
 	// ResetWorktree returns a worktree to a pristine checkout of branch,
 	// discarding local modifications.
 	ResetWorktree(worktreePath, branch string) error
+	// ResetWorktreeIfHead resets only when the worktree still has expectedHead.
+	ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error
+	// WorktreeHead returns the worktree's immutable current commit ID.
+	WorktreeHead(worktreePath string) (string, error)
 	// ResetWorktreeToRef resets worktreePath to an already resolved commit.
 	// Callers that verified safety must pass the reset target and worktree
 	// HEAD returned by IsWorktreeSafeToReset. The reset re-reads HEAD and,
@@ -271,6 +277,11 @@ func GetRemoteURL(repoRoot string) (string, error) {
 	return backendFor(repoRoot).GetRemoteURL(repoRoot)
 }
 
+// ResolveRevision resolves revision to exactly one immutable commit ID.
+func ResolveRevision(repoRoot, revision string) (string, error) {
+	return backendFor(repoRoot).ResolveRevision(repoRoot, revision)
+}
+
 // AddWorktree creates a new worktree at path based on branch.
 func AddWorktree(repoRoot, path, branch string) error {
 	return backendFor(repoRoot).AddWorktree(repoRoot, path, branch)
@@ -361,6 +372,20 @@ func ResetWorktree(worktreePath, branch string) error {
 		return err
 	}
 	return b.ResetWorktree(worktreePath, branch)
+}
+
+// ResetWorktreeIfHead resets only when the worktree still has expectedHead.
+func ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+	b, err := destructiveBackendForWorktree(worktreePath)
+	if err != nil {
+		return err
+	}
+	return b.ResetWorktreeIfHead(worktreePath, branch, expectedHead)
+}
+
+// WorktreeHead returns the worktree's immutable current commit ID.
+func WorktreeHead(worktreePath string) (string, error) {
+	return backendForWorktree(worktreePath).WorktreeHead(worktreePath)
 }
 
 // ResetWorktreeToRef resets worktreePath to an already resolved commit.

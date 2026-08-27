@@ -46,6 +46,7 @@ type LeaseInfo struct {
 	LeaseID     string    `json:"lease_id"`
 	LeaseHolder string    `json:"lease_holder"`
 	LeasedAt    time.Time `json:"leased_at"`
+	BaseSHA     string    `json:"base_sha,omitempty"`
 }
 
 // AcquireOptions controls optional acquisition behavior.
@@ -53,6 +54,9 @@ type AcquireOptions struct {
 	// SkipFetch uses the repository's existing local refs instead of fetching
 	// origin before acquiring a worktree.
 	SkipFetch bool
+	// BaseRef selects the exact revision the acquired worktree starts from.
+	// It is resolved to an immutable commit after the optional fetch.
+	BaseRef string
 }
 
 // acquireOptions controls how Acquire reserves the worktree it hands out.
@@ -64,6 +68,12 @@ type acquireOptions struct {
 	lease bool
 	// leaseHolder is an optional label stored with a lease.
 	leaseHolder string
+	// forceCreate skips reusable slots so warm-up can grow the pool.
+	forceCreate bool
+	// createUntil prevents forceCreate from growing past this managed count.
+	createUntil int
+	// baseRef selects an exact caller-supplied acquisition base.
+	baseRef string
 	// hookStdout/hookStderr receive post-create hook output. Lease mode routes
 	// hook stdout to stderr so it cannot contaminate machine-readable CLI output.
 	hookStdout io.Writer
@@ -81,6 +91,7 @@ func Acquire(repoRoot, poolDir string, poolSize int, postCreate []string) (strin
 func AcquireWithOptions(repoRoot, poolDir string, poolSize int, postCreate []string, options AcquireOptions) (string, error) {
 	acquired, err := acquire(repoRoot, poolDir, poolSize, postCreate, acquireOptions{
 		skipFetch:  options.SkipFetch,
+		baseRef:    options.BaseRef,
 		hookStdout: os.Stdout,
 		hookStderr: os.Stderr,
 	})
@@ -109,6 +120,7 @@ func AcquireLeaseInfoWithOptions(repoRoot, poolDir string, poolSize int, postCre
 		skipFetch:   options.SkipFetch,
 		lease:       true,
 		leaseHolder: holder,
+		baseRef:     options.BaseRef,
 		hookStdout:  os.Stderr,
 		hookStderr:  os.Stderr,
 	})
@@ -125,6 +137,16 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 		if err := vcs.Fetch(repoRoot); err != nil {
 			return LeaseInfo{}, fmt.Errorf("fetch failed: %w", err)
 		}
+	}
+
+	acquireBase := branch
+	baseSHA := ""
+	if opts.baseRef != "" {
+		baseSHA, err = vcs.ResolveRevision(repoRoot, opts.baseRef)
+		if err != nil {
+			return LeaseInfo{}, fmt.Errorf("cannot resolve base %q: %w", opts.baseRef, err)
+		}
+		acquireBase = baseSHA
 	}
 
 	var acquired LeaseInfo
@@ -147,6 +169,9 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 		wantFlavor := vcs.BackendNameFor(repoRoot)
 		otherFlavor := 0
 		for i, wt := range state.Worktrees {
+			if opts.forceCreate {
+				break
+			}
 			if wt.Destroying || wt.Leased || ownerAlive(wt) {
 				continue
 			}
@@ -181,7 +206,7 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			if err != nil || dirty {
 				continue
 			}
-			safe, resetRef, head, err := vcs.IsWorktreeSafeToReset(wt.Path, branch)
+			safe, resetRef, head, err := vcs.IsWorktreeSafeToReset(wt.Path, acquireBase)
 			if err != nil || !safe {
 				continue
 			}
@@ -202,7 +227,10 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			return nil
 		}
 
-		// No available worktree — create new if pool allows
+		// No available worktree — create new if pool allows.
+		if opts.createUntil > 0 && len(state.Worktrees) >= opts.createUntil {
+			return errWarmTargetReached
+		}
 		if len(state.Worktrees) >= poolSize {
 			if otherFlavor > 0 {
 				return fmt.Errorf("all %d worktrees are in use, dirty, or hold the other backend's worktrees (%d %s-flavored; the repository selects %s). Run 'treehouse status' to see details, destroy old-flavor worktrees to migrate the pool, or increase max_trees in treehouse.toml", len(state.Worktrees), otherFlavor, map[string]string{"git": "jj", "jj": "git"}[wantFlavor], wantFlavor)
@@ -235,7 +263,7 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 			fmt.Fprintf(os.Stderr, "🌳 Warning: failed to prune stale worktrees: %v\n", err)
 		}
 
-		if err := vcs.AddWorktree(repoRoot, wtPath, branch); err != nil {
+		if err := vcs.AddWorktree(repoRoot, wtPath, acquireBase); err != nil {
 			// A failed add (timeout, interrupted checkout, full disk) can leave
 			// a partial directory and a registration behind. No state entry is
 			// written, so nextName would hand out the same slot again and every
@@ -271,8 +299,73 @@ func acquire(repoRoot, poolDir string, poolSize int, postCreate []string, opts a
 	if runPostCreate {
 		hooks.Run(postCreate, acquired.Path, opts.hookStdout, opts.hookStderr)
 	}
+	acquired.BaseSHA = baseSHA
 
 	return acquired, nil
+}
+
+var errWarmTargetReached = errors.New("warm target reached")
+
+// Warm grows a pool to targetCount managed worktrees without retaining leases.
+// Existing entries count toward the target; only missing slots are created.
+func Warm(repoRoot, poolDir string, poolSize, targetCount int, postCreate []string, options AcquireOptions) ([]string, error) {
+	if targetCount < 1 {
+		return nil, fmt.Errorf("warm count must be at least 1")
+	}
+	if targetCount > poolSize {
+		return nil, fmt.Errorf("warm count %d exceeds max_trees %d", targetCount, poolSize)
+	}
+
+	var created []string
+	fetched := false
+	for {
+		count, err := managedWorktreeCount(poolDir)
+		if err != nil {
+			return created, err
+		}
+		if count >= targetCount {
+			return created, nil
+		}
+
+		lease, err := acquire(repoRoot, poolDir, poolSize, postCreate, acquireOptions{
+			skipFetch:   options.SkipFetch || fetched,
+			lease:       true,
+			leaseHolder: "treehouse:warm",
+			forceCreate: true,
+			createUntil: targetCount,
+			baseRef:     options.BaseRef,
+			hookStdout:  os.Stderr,
+			hookStderr:  os.Stderr,
+		})
+		if err != nil {
+			if errors.Is(err, errWarmTargetReached) {
+				return created, nil
+			}
+			return created, err
+		}
+		fetched = true
+		leaseID := lease.LeaseID
+		if err := ReleaseConditional(poolDir, lease.Path, ReleasePreconditions{
+			ExpectedLeaseID: &leaseID,
+		}, nil); err != nil {
+			return created, fmt.Errorf("created %s but could not return its warm-up lease: %w", lease.Path, err)
+		}
+		created = append(created, lease.Path)
+	}
+}
+
+func managedWorktreeCount(poolDir string) (int, error) {
+	count := 0
+	err := WithStateLock(poolDir, func() error {
+		state, err := ReadState(poolDir)
+		if err != nil {
+			return err
+		}
+		state = healState(state)
+		count = len(state.Worktrees)
+		return WriteState(poolDir, state)
+	})
+	return count, err
 }
 
 func leaseInfoFromEntry(wt WorktreeEntry) LeaseInfo {
@@ -308,11 +401,17 @@ func markAcquired(wt *WorktreeEntry, opts acquireOptions) error {
 // identifies the worktree's current lease.
 var ErrLeasePreconditionFailed = errors.New("lease precondition failed")
 
-// ReleasePreconditions optionally constrain a release to the current lease.
+// ErrHeadPreconditionFailed reports that a conditional release could not prove
+// the worktree still has the caller's expected commit.
+var ErrHeadPreconditionFailed = errors.New("head precondition failed")
+
+// ReleasePreconditions optionally constrain a release to the current lease and
+// worktree commit.
 // Pointer fields distinguish an omitted condition from an expected empty value.
 type ReleasePreconditions struct {
 	ExpectedLeaseID     *string
 	ExpectedLeaseHolder *string
+	ExpectedHead        *string
 }
 
 // Release resets a managed worktree, clears its short-lived owner reservation or
@@ -364,12 +463,28 @@ func ReleaseConditional(poolDir, worktreePath string, preconditions ReleasePreco
 		if err != nil {
 			return err
 		}
+		if preconditions.ExpectedHead != nil {
+			if markerless {
+				return fmt.Errorf("%w: worktree %s has no VCS marker", ErrHeadPreconditionFailed, worktreePath)
+			}
+			head, err := vcs.WorktreeHead(worktreePath)
+			if err != nil {
+				return fmt.Errorf("%w: cannot read worktree HEAD: %v", ErrHeadPreconditionFailed, err)
+			}
+			if head != *preconditions.ExpectedHead {
+				return fmt.Errorf("%w: worktree HEAD is %s, expected %s", ErrHeadPreconditionFailed, head, *preconditions.ExpectedHead)
+			}
+		}
 		if beforeReset != nil {
 			if err := beforeReset(); err != nil {
 				return err
 			}
 		}
-		if !markerless {
+		if preconditions.ExpectedHead != nil {
+			if err := vcs.ResetWorktreeIfHead(worktreePath, branch, *preconditions.ExpectedHead); err != nil {
+				return fmt.Errorf("%w: %v", ErrHeadPreconditionFailed, err)
+			}
+		} else if !markerless {
 			if err := vcs.ResetWorktree(worktreePath, branch); err != nil {
 				return err
 			}
