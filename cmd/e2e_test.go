@@ -20,6 +20,7 @@ type leaseJSONResult struct {
 	LeaseID     string    `json:"lease_id"`
 	LeaseHolder string    `json:"lease_holder"`
 	LeasedAt    time.Time `json:"leased_at"`
+	BaseSHA     string    `json:"base_sha"`
 }
 
 type statusJSONResult struct {
@@ -605,6 +606,81 @@ func TestGetJSONRequiresLease(t *testing.T) {
 	}
 }
 
+func TestGetLeaseExactBaseReturnsResolvedSHA(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+	baseSHA := gitCmd(t, repoDir, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("newer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, repoDir, "add", "README.md")
+	gitCmd(t, repoDir, "commit", "-m", "newer")
+
+	stdout, stderr, code := runTreehouse(t, repoDir, homeDir, nil,
+		"get", "--lease", "--json", "--no-fetch", "--base", "HEAD~1")
+	if code != 0 {
+		t.Fatalf("exact-base lease failed (code %d): %s", code, stderr)
+	}
+	var lease leaseJSONResult
+	if err := json.Unmarshal([]byte(stdout), &lease); err != nil {
+		t.Fatalf("exact-base lease returned invalid JSON %q: %v", stdout, err)
+	}
+	if lease.BaseSHA != baseSHA {
+		t.Fatalf("base_sha = %q, want %q", lease.BaseSHA, baseSHA)
+	}
+	if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head != baseSHA {
+		t.Fatalf("leased worktree HEAD = %q, want exact base %q", head, baseSHA)
+	}
+}
+
+func TestGetBaseRequiresLeaseAndResolvableRevision(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+
+	_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "get", "--base", "HEAD")
+	if code == 0 || !strings.Contains(stderr, "--base requires --lease") {
+		t.Fatalf("--base without --lease should fail, code=%d stderr=%q", code, stderr)
+	}
+
+	_, stderr, code = runTreehouse(t, repoDir, homeDir, nil,
+		"get", "--lease", "--no-fetch", "--base", "missing-revision")
+	if code == 0 || !strings.Contains(stderr, "cannot resolve base") {
+		t.Fatalf("unresolvable base should fail, code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestWarmCreatesTargetPoolAndIsIdempotent(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+
+	_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "warm", "--count", "3", "--no-fetch")
+	if code != 0 {
+		t.Fatalf("warm failed (code %d): %s", code, stderr)
+	}
+	if !strings.Contains(stderr, "3 worktrees (3 created)") {
+		t.Fatalf("warm result did not report created slots: %q", stderr)
+	}
+
+	statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status", "--json")
+	if code != 0 {
+		t.Fatalf("status after warm failed (code %d): %s", code, statusErr)
+	}
+	var statuses []statusJSONResult
+	if err := json.Unmarshal([]byte(statusOut), &statuses); err != nil {
+		t.Fatalf("status after warm returned invalid JSON %q: %v", statusOut, err)
+	}
+	if len(statuses) != 3 {
+		t.Fatalf("warm created %d managed worktrees, want 3", len(statuses))
+	}
+	for _, status := range statuses {
+		if status.Status != "available" {
+			t.Fatalf("warmed worktree %s status = %q, want available", status.Path, status.Status)
+		}
+	}
+
+	_, stderr, code = runTreehouse(t, repoDir, homeDir, nil, "warm", "--count", "3", "--no-fetch")
+	if code != 0 || !strings.Contains(stderr, "3 worktrees (0 created)") {
+		t.Fatalf("repeated warm should be a no-op, code=%d stderr=%q", code, stderr)
+	}
+}
+
 func TestLeasedWorktreeSkippedByGetAndPrune(t *testing.T) {
 	repoDir, homeDir := setupTestRepo(t)
 
@@ -775,6 +851,50 @@ func TestReturnConditionalLeaseIdentityLifecycle(t *testing.T) {
 		"--if-lease-id", current.LeaseID, "--if-lease-holder", current.LeaseHolder, current.Path)
 	if code != 0 {
 		t.Fatalf("current identity did not release, code=%d stderr=%q", code, stderr)
+	}
+}
+
+func TestReturnConditionalExpectedHeadLifecycle(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+	lease := acquireLeaseJSON(t, repoDir, homeDir, "integration")
+	baseSHA := gitCmd(t, lease.Path, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("built\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, lease.Path, "add", "result.txt")
+	gitCmd(t, lease.Path, "commit", "-m", "build result")
+	resultSHA := gitCmd(t, lease.Path, "rev-parse", "HEAD")
+
+	_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force",
+		"--if-lease-id", lease.LeaseID, "--if-head", baseSHA, lease.Path)
+	if code == 0 || !strings.Contains(stderr, "head precondition failed") {
+		t.Fatalf("stale expected HEAD should refuse, code=%d stderr=%q", code, stderr)
+	}
+	if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head != resultSHA {
+		t.Fatalf("refused return changed HEAD from %s to %s", resultSHA, head)
+	}
+	statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status", "--json")
+	if code != 0 {
+		t.Fatalf("status after refused return failed (code %d): %s", code, statusErr)
+	}
+	if !strings.Contains(statusOut, lease.LeaseID) || !strings.Contains(statusOut, `"status":"leased"`) {
+		t.Fatalf("refused return did not preserve lease: %s", statusOut)
+	}
+
+	_, stderr, code = runTreehouse(t, repoDir, homeDir, nil, "return", "--force",
+		"--if-lease-id", lease.LeaseID, "--if-head", resultSHA, lease.Path)
+	if code != 0 {
+		t.Fatalf("matching lease and HEAD should return worktree, code=%d stderr=%q", code, stderr)
+	}
+	if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head == resultSHA {
+		t.Fatalf("successful return did not reset result commit %s", resultSHA)
+	}
+
+	_, stderr, code = runTreehouse(t, repoDir, homeDir, nil,
+		"return", "--force", "--if-head", resultSHA, lease.Path)
+	if code == 0 || !strings.Contains(stderr, "--if-head requires --if-lease-id") {
+		t.Fatalf("--if-head without lease identity should fail, code=%d stderr=%q", code, stderr)
 	}
 }
 
@@ -1036,6 +1156,85 @@ func TestGetRecoversFromStaleWorktreeRegistration(t *testing.T) {
 	// The worktree directory must actually exist on disk after get.
 	if _, err := os.Stat(filepath.Join(stalePath, "README.md")); err != nil {
 		t.Errorf("worktree was not recreated at %s: %v", stalePath, err)
+	}
+}
+
+func TestGetSkipsNonEmptyUnregisteredSlot(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+	if err := os.WriteFile(filepath.Join(repoDir, "treehouse.toml"), []byte("max_trees = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, code := runTreehouse(t, repoDir, homeDir, nil, "status"); code != 0 {
+		t.Fatalf("initial status failed (code %d)", code)
+	}
+	matches, err := filepath.Glob(filepath.Join(homeDir, ".treehouse", filepath.Base(repoDir)+"-*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected exactly one pool dir under %s/.treehouse, got %v: %v", homeDir, matches, err)
+	}
+	strayPath := filepath.Join(matches[0], "1", filepath.Base(repoDir))
+	if err := os.MkdirAll(strayPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(strayPath, "uncommitted.txt")
+	if err := os.WriteFile(marker, []byte("must survive\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "get", "--lease", "--no-fetch")
+	if code != 0 {
+		t.Fatalf("get --lease failed on non-empty unregistered slot (code %d): %s", code, stderr)
+	}
+	wantPath := filepath.Join(matches[0], "2", filepath.Base(repoDir))
+	if got := strings.TrimSpace(stdout); got != wantPath {
+		t.Fatalf("leased path = %q, want %q (stderr: %s)", got, wantPath, stderr)
+	}
+	if !strings.Contains(stderr, strayPath) || !strings.Contains(stderr, "trying the next slot") {
+		t.Fatalf("expected actionable warning naming %s, got: %s", strayPath, stderr)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "must survive\n" {
+		t.Fatalf("unmanaged work was not preserved: data=%q err=%v", data, err)
+	}
+	listOut := filepath.ToSlash(gitCmd(t, repoDir, "worktree", "list", "--porcelain"))
+	if !strings.Contains(listOut, filepath.ToSlash(wantPath)) {
+		t.Fatalf("new worktree is not registered at %s:\n%s", wantPath, listOut)
+	}
+	if strings.Contains(listOut, filepath.ToSlash(strayPath)) {
+		t.Fatalf("unmanaged slot was unexpectedly registered:\n%s", listOut)
+	}
+}
+
+func TestGetReclaimsEmptyUnregisteredSlot(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+
+	if _, _, code := runTreehouse(t, repoDir, homeDir, nil, "status"); code != 0 {
+		t.Fatalf("initial status failed (code %d)", code)
+	}
+	matches, err := filepath.Glob(filepath.Join(homeDir, ".treehouse", filepath.Base(repoDir)+"-*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected exactly one pool dir under %s/.treehouse, got %v: %v", homeDir, matches, err)
+	}
+	emptyPath := filepath.Join(matches[0], "1", filepath.Base(repoDir))
+	if err := os.MkdirAll(emptyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "get", "--lease", "--no-fetch")
+	if code != 0 {
+		t.Fatalf("get --lease failed on empty unregistered slot (code %d): %s", code, stderr)
+	}
+	if got := strings.TrimSpace(stdout); got != emptyPath {
+		t.Fatalf("leased path = %q, want reclaimed path %q", got, emptyPath)
+	}
+	if strings.Contains(stderr, "blocked by an unmanaged path") {
+		t.Fatalf("empty slot should be reclaimed without a warning: %s", stderr)
+	}
+	listOut := filepath.ToSlash(gitCmd(t, repoDir, "worktree", "list", "--porcelain"))
+	if !strings.Contains(listOut, filepath.ToSlash(emptyPath)) {
+		t.Fatalf("reclaimed worktree is not registered at %s:\n%s", emptyPath, listOut)
+	}
+	if _, err := os.Stat(filepath.Join(emptyPath, "README.md")); err != nil {
+		t.Fatalf("reclaimed worktree was not populated: %v", err)
 	}
 }
 

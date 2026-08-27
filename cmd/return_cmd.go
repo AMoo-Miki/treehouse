@@ -18,6 +18,7 @@ var (
 	returnForce         bool
 	returnIfLeaseID     string
 	returnIfLeaseHolder string
+	returnIfHead        string
 )
 
 var (
@@ -31,6 +32,14 @@ var returnCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if cmd.Flags().Changed("if-lease-id") && returnIfLeaseID == "" {
 			return fmt.Errorf("--if-lease-id cannot be empty")
+		}
+		if cmd.Flags().Changed("if-head") {
+			if returnIfHead == "" {
+				return fmt.Errorf("--if-head cannot be empty")
+			}
+			if !cmd.Flags().Changed("if-lease-id") {
+				return fmt.Errorf("--if-head requires --if-lease-id")
+			}
 		}
 
 		wtPath, err := resolveWorktreePath(args)
@@ -46,7 +55,9 @@ var returnCmd = &cobra.Command{
 			return err
 		}
 
-		conditional := cmd.Flags().Changed("if-lease-id") || cmd.Flags().Changed("if-lease-holder")
+		conditional := cmd.Flags().Changed("if-lease-id") ||
+			cmd.Flags().Changed("if-lease-holder") ||
+			cmd.Flags().Changed("if-head")
 		if conditional {
 			preconditions := pool.ReleasePreconditions{}
 			if cmd.Flags().Changed("if-lease-id") {
@@ -54,6 +65,9 @@ var returnCmd = &cobra.Command{
 			}
 			if cmd.Flags().Changed("if-lease-holder") {
 				preconditions.ExpectedLeaseHolder = &returnIfLeaseHolder
+			}
+			if cmd.Flags().Changed("if-head") {
+				preconditions.ExpectedHead = &returnIfHead
 			}
 			err = pool.ValidateReleasePreconditions(poolDir, wtPath, preconditions)
 			if err == nil {
@@ -89,6 +103,7 @@ func init() {
 	returnCmd.Flags().BoolVar(&returnForce, "force", false, "Clean, reset, and return without prompting")
 	returnCmd.Flags().StringVar(&returnIfLeaseID, "if-lease-id", "", "Return only if the current lease has this identity")
 	returnCmd.Flags().StringVar(&returnIfLeaseHolder, "if-lease-holder", "", "Return only if the current lease has this holder")
+	returnCmd.Flags().StringVar(&returnIfHead, "if-head", "", "Return only if the worktree still has this exact commit (requires --if-lease-id)")
 	rootCmd.AddCommand(returnCmd)
 }
 

@@ -23,6 +23,7 @@ var (
 	getLeaseHolder string
 	getJSON        bool
 	getNoFetch     bool
+	getBase        string
 )
 
 // Process seams, overridable in tests, matching the pattern in internal/pool.
@@ -50,12 +51,21 @@ func init() {
 	getCmd.Flags().StringVar(&getLeaseHolder, "lease-holder", "", "Optional label recorded as the lease holder (defaults to $TREEHOUSE_LEASE_HOLDER)")
 	getCmd.Flags().BoolVar(&getJSON, "json", false, "Print lease allocation as JSON (requires --lease)")
 	getCmd.Flags().BoolVar(&getNoFetch, "no-fetch", false, "Skip fetching origin before acquiring; use existing local refs")
+	getCmd.Flags().StringVar(&getBase, "base", "", "Start the lease at an exact revision resolved after fetching (requires --lease)")
 	rootCmd.AddCommand(getCmd)
 }
 
 func getRunE(cmd *cobra.Command, args []string) error {
 	if getJSON && !getLease {
 		return fmt.Errorf("--json requires --lease")
+	}
+	if cmd.Flags().Changed("base") {
+		if !getLease {
+			return fmt.Errorf("--base requires --lease")
+		}
+		if strings.TrimSpace(getBase) == "" {
+			return fmt.Errorf("--base cannot be empty")
+		}
 	}
 
 	repoRoot, err := vcs.FindRepoRoot()
@@ -151,6 +161,7 @@ func getLeaseRunE(repoRoot, poolDir string, cfg config.Config) error {
 
 	lease, err := pool.AcquireLeaseInfoWithOptions(repoRoot, poolDir, cfg.MaxTrees, cfg.Hooks.PostCreate, holder, pool.AcquireOptions{
 		SkipFetch: getNoFetch,
+		BaseRef:   getBase,
 	})
 	if err != nil {
 		return err

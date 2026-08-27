@@ -1,11 +1,13 @@
 package pool
 
 import (
+	"bytes"
 	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -116,6 +118,166 @@ func TestAcquire_HookFailureDoesNotFailAcquire(t *testing.T) {
 	// The second hook must still have run despite the first failing.
 	if _, err := os.Stat(filepath.Join(wtPath, "second-ran.txt")); err != nil {
 		t.Fatalf("expected second hook to run despite first failing: %v", err)
+	}
+}
+
+func TestNextWorktreeTargetReclaimsEmptyDirectory(t *testing.T) {
+	poolDir := t.TempDir()
+	repoName := "myrepo"
+	emptyPath := filepath.Join(poolDir, "1", repoName)
+	if err := os.MkdirAll(emptyPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var diagnostics bytes.Buffer
+	name, path, err := nextWorktreeTarget(State{}, poolDir, repoName, &diagnostics)
+	if err != nil {
+		t.Fatalf("nextWorktreeTarget failed: %v", err)
+	}
+	if name != "1" || path != emptyPath {
+		t.Fatalf("target = (%q, %q), want (%q, %q)", name, path, "1", emptyPath)
+	}
+	if _, err := os.Stat(emptyPath); !os.IsNotExist(err) {
+		t.Fatalf("empty remnant was not removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Dir(emptyPath)); !os.IsNotExist(err) {
+		t.Fatalf("verified-empty slot was not reclaimed for failure-safe creation: %v", err)
+	}
+	if diagnostics.Len() != 0 {
+		t.Fatalf("unexpected diagnostics: %s", diagnostics.String())
+	}
+}
+
+func TestNextWorktreeTargetPreservesObstaclesAndUsesNextSlot(t *testing.T) {
+	tests := []struct {
+		name  string
+		plant func(t *testing.T, target string)
+	}{
+		{
+			name: "non-empty directory",
+			plant: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(target, "work.txt"), []byte("preserve\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "file",
+			plant: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(target, []byte("preserve\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "unexpected slot content",
+			plant: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(target), "unknown.txt"), []byte("preserve\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty target with unexpected sibling",
+			plant: func(t *testing.T, target string) {
+				t.Helper()
+				if err := os.MkdirAll(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(filepath.Dir(target), "unknown.txt"), []byte("preserve\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			poolDir := t.TempDir()
+			repoName := "myrepo"
+			obstacle := filepath.Join(poolDir, "1", repoName)
+			tt.plant(t, obstacle)
+
+			var diagnostics bytes.Buffer
+			name, path, err := nextWorktreeTarget(State{}, poolDir, repoName, &diagnostics)
+			if err != nil {
+				t.Fatalf("nextWorktreeTarget failed: %v", err)
+			}
+			wantPath := filepath.Join(poolDir, "2", repoName)
+			if name != "2" || path != wantPath {
+				t.Fatalf("target = (%q, %q), want (%q, %q)", name, path, "2", wantPath)
+			}
+			if _, err := os.Lstat(filepath.Join(poolDir, "1")); err != nil {
+				t.Fatalf("slot obstacle was not preserved: %v", err)
+			}
+			if !strings.Contains(diagnostics.String(), filepath.Join(poolDir, "1")) ||
+				!strings.Contains(diagnostics.String(), "trying the next slot") {
+				t.Fatalf("diagnostic is not actionable: %s", diagnostics.String())
+			}
+		})
+	}
+}
+
+func TestNextWorktreeTargetSkipsConsecutiveObstacles(t *testing.T) {
+	poolDir := t.TempDir()
+	repoName := "myrepo"
+	for n := 1; n <= 3; n++ {
+		target := filepath.Join(poolDir, strconv.Itoa(n), repoName)
+		if err := os.MkdirAll(target, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, "work.txt"), []byte("preserve\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var diagnostics bytes.Buffer
+	name, path, err := nextWorktreeTarget(State{}, poolDir, repoName, &diagnostics)
+	if err != nil {
+		t.Fatalf("nextWorktreeTarget failed: %v", err)
+	}
+	wantPath := filepath.Join(poolDir, "4", repoName)
+	if name != "4" || path != wantPath {
+		t.Fatalf("target = (%q, %q), want (%q, %q)", name, path, "4", wantPath)
+	}
+	if got := strings.Count(diagnostics.String(), "trying the next slot"); got != 3 {
+		t.Fatalf("warning count = %d, want 3: %s", got, diagnostics.String())
+	}
+}
+
+func TestAcquireLeaseSkipsNonEmptyUnmanagedSlotWithoutConsumingCapacity(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	obstacle := filepath.Join(poolDir, "1", filepath.Base(repoDir))
+	if err := os.MkdirAll(obstacle, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(obstacle, "work.txt")
+	if err := os.WriteFile(marker, []byte("preserve\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	leased, err := AcquireLeaseInfoWithOptions(repoDir, poolDir, 1, nil, "test", AcquireOptions{SkipFetch: true})
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfoWithOptions failed: %v", err)
+	}
+	want := filepath.Join(poolDir, "2", filepath.Base(repoDir))
+	if leased.Path != want {
+		t.Fatalf("leased path = %q, want %q", leased.Path, want)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "preserve\n" {
+		t.Fatalf("unmanaged work was not preserved: data=%q err=%v", data, err)
 	}
 }
 
@@ -2188,6 +2350,67 @@ func TestAcquireLease_ConcurrentAcquiresNeverDoubleLease(t *testing.T) {
 	}
 }
 
+func TestWarmCreatesOnlyMissingSlotsAndReturnsThemAvailable(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+
+	created, err := Warm(repoDir, poolDir, 3, 3, nil, AcquireOptions{SkipFetch: true})
+	if err != nil {
+		t.Fatalf("Warm failed: %v", err)
+	}
+	if len(created) != 3 {
+		t.Fatalf("Warm created %d worktrees, want 3", len(created))
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 3 {
+		t.Fatalf("warm pool contains %d worktrees, want 3", len(state.Worktrees))
+	}
+	for _, wt := range state.Worktrees {
+		if wt.Leased || wt.OwnerPID != 0 {
+			t.Fatalf("warmed worktree retained a reservation: %#v", wt)
+		}
+	}
+
+	created, err = Warm(repoDir, poolDir, 3, 3, nil, AcquireOptions{SkipFetch: true})
+	if err != nil {
+		t.Fatalf("repeated Warm failed: %v", err)
+	}
+	if len(created) != 0 {
+		t.Fatalf("repeated Warm created %d worktrees, want 0", len(created))
+	}
+
+	if _, err := Warm(repoDir, poolDir, 3, 4, nil, AcquireOptions{SkipFetch: true}); err == nil {
+		t.Fatal("Warm accepted a target above max_trees")
+	}
+}
+
+func TestConcurrentWarmDoesNotGrowPastTarget(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	errs := make(chan error, 2)
+
+	for range 2 {
+		go func() {
+			_, err := Warm(repoDir, poolDir, 6, 3, nil, AcquireOptions{SkipFetch: true})
+			errs <- err
+		}()
+	}
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Warm failed: %v", err)
+		}
+	}
+
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 3 {
+		t.Fatalf("concurrent Warm grew pool to %d worktrees, want exactly 3", len(state.Worktrees))
+	}
+}
+
 func TestReleaseConditional_ConcurrentIdentityReleasesExactlyOnce(t *testing.T) {
 	repoDir, poolDir := setupLocalRepo(t)
 	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "automation-A")
@@ -2248,6 +2471,45 @@ func TestReleaseConditional_ConcurrentIdentityReleasesExactlyOnce(t *testing.T) 
 	}
 	if len(state.Worktrees) != 1 || state.Worktrees[0].Leased {
 		t.Fatalf("expected lease released exactly once, got %#v", state.Worktrees)
+	}
+}
+
+func TestReleaseConditional_HeadChangeDuringPreparationRefusesReset(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+	preconditions := ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		ExpectedHead:    &expectedHead,
+	}
+
+	err = ReleaseConditional(poolDir, lease.Path, preconditions, func() error {
+		if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("result\n"), 0o644); err != nil {
+			return err
+		}
+		runGit(t, lease.Path, "add", "result.txt")
+		runGit(t, lease.Path, "commit", "-m", "result")
+		return nil
+	})
+	if !errors.Is(err, ErrHeadPreconditionFailed) {
+		t.Fatalf("ReleaseConditional error = %v, want head precondition failure", err)
+	}
+	resultHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+	if resultHead == expectedHead {
+		t.Fatal("test preparation did not change HEAD")
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+		t.Fatalf("failed head precondition did not preserve lease: %#v", state.Worktrees)
+	}
+	if _, err := os.Stat(filepath.Join(lease.Path, "result.txt")); err != nil {
+		t.Fatalf("failed head precondition discarded result: %v", err)
 	}
 }
 
@@ -2759,5 +3021,85 @@ func TestPrune_MarkerlessSlotSkippedAsCannotVerify(t *testing.T) {
 	}
 	if _, err := os.Stat(wtPath); err != nil {
 		t.Fatalf("markerless slot must stay on disk: %v", err)
+	}
+}
+
+func TestCleanupPartialWorktreeRemovesSlotAndRegistration(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+
+	slotDir := filepath.Join(poolDir, "1")
+	wtPath := filepath.Join(slotDir, filepath.Base(repoDir))
+	if err := os.MkdirAll(slotDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "worktree", "add", "--detach", wtPath, "HEAD")
+
+	cleanupPartialWorktree(repoDir, slotDir, wtPath)
+
+	if _, err := os.Stat(slotDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected the partial slot to be removed, got %v", err)
+	}
+	out, err := exec.Command("git", "-C", repoDir, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list failed: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), wtPath) {
+		t.Fatalf("expected the stale registration to be pruned, got:\n%s", out)
+	}
+}
+
+func TestAcquireReusesSlotNameAfterFailedWorktreeCreation(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+
+	slotDir := filepath.Join(poolDir, "1")
+	wtPath := filepath.Join(slotDir, filepath.Base(repoDir))
+	if err := os.MkdirAll(slotDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "worktree", "add", "--detach", wtPath, "HEAD")
+	cleanupPartialWorktree(repoDir, slotDir, wtPath)
+
+	got, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire after a cleaned-up failure should succeed: %v", err)
+	}
+	if got != wtPath {
+		t.Fatalf("expected the freed slot %q to be reused, got %q", wtPath, got)
+	}
+}
+
+// TestCleanupPartialWorktreeClearsInitializingLock pins recovery from an
+// interrupted worktree creation. Git locks a worktree while it is being
+// created ("initializing") and unlocks it only on success, while
+// `git worktree prune` silently skips every locked registration. Without
+// clearing that lock the slot stays registered forever and every later
+// Acquire fails with "is a missing but locked worktree".
+func TestCleanupPartialWorktreeClearsInitializingLock(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+
+	slotDir := filepath.Join(poolDir, "1")
+	wtPath := filepath.Join(slotDir, filepath.Base(repoDir))
+	if err := os.MkdirAll(slotDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, repoDir, "worktree", "add", "--detach", wtPath, "HEAD")
+	runGit(t, repoDir, "worktree", "lock", "--reason", "initializing", wtPath)
+
+	cleanupPartialWorktree(repoDir, slotDir, wtPath)
+
+	out, err := exec.Command("git", "-C", repoDir, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list failed: %v\n%s", err, out)
+	}
+	if strings.Contains(string(out), wtPath) {
+		t.Fatalf("expected the locked registration to be cleared, got:\n%s", out)
+	}
+
+	got, err := Acquire(repoDir, poolDir, 4, nil)
+	if err != nil {
+		t.Fatalf("Acquire after a cleaned-up interrupted creation should succeed: %v", err)
+	}
+	if got != wtPath {
+		t.Fatalf("expected the freed slot %q to be reused, got %q", wtPath, got)
 	}
 }
