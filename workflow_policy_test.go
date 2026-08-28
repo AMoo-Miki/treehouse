@@ -141,6 +141,7 @@ func TestReleaseWorkflowIsDirectAndPRFree(t *testing.T) {
 	for _, required := range []string{
 		"next_release.py",
 		"github.ref == 'refs/heads/main'",
+		"github.event.workflow_run.head_sha == github.sha",
 		"workflow_run.conclusion == 'success'",
 		"gh release create",
 		"--clobber",
