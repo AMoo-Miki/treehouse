@@ -197,6 +197,7 @@ You can instead keep the pool [inside the project](#in-project-storage) with `--
 | `return`  | `--if-lease-id` | Return only if the current lease has the expected per-acquisition identity |
 | `return`  | `--if-lease-holder` | Return only if the current lease has the expected holder |
 | `return`  | `--if-head` | Return only if the worktree still has the expected commit (requires `--if-lease-id`) |
+| `return`  | `--if-clean` | Return only if the worktree holds no uncommitted or untracked work (requires `--if-lease-id` and `--if-head`) |
 | `prune`   | `--yes`   | Delete listed prune candidates instead of doing a dry run |
 | `prune`   | `--all`   | Sweep every managed pool under the user-level treehouse root |
 | `prune`   | `--global` | Alias for `--all` |
@@ -270,7 +271,19 @@ treehouse return --force \
 
 Treehouse compares lease conditions while holding the pool state lock. A missing lease or mismatch exits nonzero before process termination, worktree reset, or state clearing. When `--if-head` is supplied, the final reset also atomically refuses a changed commit, so work committed after the caller recorded `result_sha` is preserved with the lease. The same state lock fences a matching return through the final clear, so the identity succeeds once and cannot release a later acquisition of the same path. `--if-lease-holder` is optional; use `--if-lease-id` for ABA protection when a holder may be reused.
 
-For backward compatibility, `treehouse return <path>` without conditions keeps its original unconditional path-only behavior. Existing path-only scripts and `treehouse get --lease` stdout are unchanged.
+`--if-head` proves only which commit the worktree is on; a return still cleans and discards anything uncommitted at that commit. Add `--if-clean` when the worktree must not lose post-commit work:
+
+```sh
+treehouse return --force \
+  --if-lease-id "$lease_id" \
+  --if-head "$result_sha" \
+  --if-clean \
+  "$path"
+```
+
+`--if-clean` requires both `--if-lease-id` and `--if-head`; an incomplete combination exits nonzero before any process termination, reset, or state change. With it, a worktree holding modified, staged, or untracked files is refused instead of cleaned: the command exits nonzero and leaves the worktree bytes, the lease, and HEAD exactly as they were, so a caller can inspect or commit the work and retry. Treehouse checks the tree inside the release transaction before it terminates processes, and decides again inside the guarded reset, so work that appears while the return is in progress is preserved too. On Git that second check and the commit comparison both run under the worktree's exclusive `HEAD.lock`, so they cannot disagree. On jj the same check runs immediately before the destructive rewrite, but jj is lock-free by design: there is no equivalent exclusive lock, so nothing excludes a concurrent `jj` command between the check and the rewrite. A worktree whose cleanliness cannot be verified is refused, not cleaned.
+
+For backward compatibility, `treehouse return <path>` without conditions keeps its original unconditional path-only behavior, and `--force`/`--if-head` without `--if-clean` still clean and reset a dirty worktree. Existing path-only scripts and `treehouse get --lease` stdout are unchanged.
 
 ### Warming a fixed pool
 

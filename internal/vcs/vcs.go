@@ -78,8 +78,11 @@ type Backend interface {
 	// ResetWorktree returns a worktree to a pristine checkout of branch,
 	// discarding local modifications.
 	ResetWorktree(worktreePath, branch string) error
-	// ResetWorktreeIfHead resets only when the worktree still has expectedHead.
-	ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error
+	// ResetWorktreeIfHead resets only when the worktree still has
+	// expectedHead. When requireClean is set the reset additionally
+	// refuses a worktree holding uncommitted work, so a caller can
+	// return a slot without discarding post-commit changes.
+	ResetWorktreeIfHead(worktreePath, branch, expectedHead string, requireClean bool) error
 	// WorktreeHead returns the worktree's immutable current commit ID.
 	WorktreeHead(worktreePath string) (string, error)
 	// ResetWorktreeToRef resets worktreePath to an already resolved commit.
@@ -374,13 +377,14 @@ func ResetWorktree(worktreePath, branch string) error {
 	return b.ResetWorktree(worktreePath, branch)
 }
 
-// ResetWorktreeIfHead resets only when the worktree still has expectedHead.
-func ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+// ResetWorktreeIfHead resets only when the worktree still has expectedHead,
+// and (with requireClean) only while the worktree holds no uncommitted work.
+func ResetWorktreeIfHead(worktreePath, branch, expectedHead string, requireClean bool) error {
 	b, err := destructiveBackendForWorktree(worktreePath)
 	if err != nil {
 		return err
 	}
-	return b.ResetWorktreeIfHead(worktreePath, branch, expectedHead)
+	return b.ResetWorktreeIfHead(worktreePath, branch, expectedHead, requireClean)
 }
 
 // WorktreeHead returns the worktree's immutable current commit ID.

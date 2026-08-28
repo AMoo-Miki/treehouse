@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/kunchenguid/treehouse/internal/process"
+	"github.com/kunchenguid/treehouse/internal/vcs"
 )
 
 func setupRepo(t *testing.T) (repoDir, poolDir string) {
@@ -2510,6 +2511,252 @@ func TestReleaseConditional_HeadChangeDuringPreparationRefusesReset(t *testing.T
 	}
 	if _, err := os.Stat(filepath.Join(lease.Path, "result.txt")); err != nil {
 		t.Fatalf("failed head precondition discarded result: %v", err)
+	}
+}
+
+func TestReleaseConditional_RequireCleanRefusesUncommittedWork(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		content string
+		dirty   func(t *testing.T, wtPath, file string)
+	}{
+		{
+			name:    "untracked",
+			file:    "scratch.txt",
+			content: "untracked\n",
+		},
+		{
+			name:    "tracked modification",
+			file:    "README.md",
+			content: "modified\n",
+		},
+		{
+			name:    "staged addition",
+			file:    "staged.txt",
+			content: "staged\n",
+			dirty: func(t *testing.T, wtPath, file string) {
+				runGit(t, wtPath, "add", file)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir, poolDir := setupLocalRepo(t)
+			lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+			if err != nil {
+				t.Fatalf("AcquireLeaseInfo failed: %v", err)
+			}
+			expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+
+			dirtyPath := filepath.Join(lease.Path, tc.file)
+			if err := os.WriteFile(dirtyPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.dirty != nil {
+				tc.dirty(t, lease.Path, tc.file)
+			}
+
+			prepared := false
+			err = ReleaseConditional(poolDir, lease.Path, ReleasePreconditions{
+				ExpectedLeaseID: &lease.LeaseID,
+				ExpectedHead:    &expectedHead,
+				RequireClean:    true,
+			}, func() error {
+				prepared = true
+				return nil
+			})
+			if !errors.Is(err, ErrCleanPreconditionFailed) {
+				t.Fatalf("ReleaseConditional error = %v, want clean precondition failure", err)
+			}
+			if prepared {
+				t.Fatal("refused clean release still ran caller preparation")
+			}
+			if data, readErr := os.ReadFile(dirtyPath); readErr != nil || string(data) != tc.content {
+				t.Fatalf("refused clean release lost uncommitted work: data=%q err=%v", data, readErr)
+			}
+			if head := gitOut(t, lease.Path, "rev-parse", "HEAD"); head != expectedHead {
+				t.Fatalf("refused clean release moved HEAD from %s to %s", expectedHead, head)
+			}
+			state, err := ReadState(poolDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+				t.Fatalf("refused clean release did not preserve lease: %#v", state.Worktrees)
+			}
+		})
+	}
+}
+
+func TestReleaseConditional_RequireCleanReleasesCleanWorktree(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("result\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, lease.Path, "add", "result.txt")
+	runGit(t, lease.Path, "commit", "-m", "result")
+	expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+
+	prepared := false
+	err = ReleaseConditional(poolDir, lease.Path, ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		ExpectedHead:    &expectedHead,
+		RequireClean:    true,
+	}, func() error {
+		prepared = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("clean conditional release failed: %v", err)
+	}
+	if !prepared {
+		t.Fatal("clean conditional release skipped caller preparation")
+	}
+	if head := gitOut(t, lease.Path, "rev-parse", "HEAD"); head == expectedHead {
+		t.Fatalf("clean conditional release did not reset committed work at %s", expectedHead)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || state.Worktrees[0].Leased {
+		t.Fatalf("clean conditional release did not clear lease: %#v", state.Worktrees)
+	}
+}
+
+func TestReleaseConditional_RequireCleanWithoutExpectedHeadIsRejected(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	preconditions := ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		RequireClean:    true,
+	}
+
+	if err := ValidateReleasePreconditions(poolDir, lease.Path, preconditions); err == nil {
+		t.Fatal("expected validation to reject a clean requirement without an expected head")
+	}
+
+	prepared := false
+	err = ReleaseConditional(poolDir, lease.Path, preconditions, func() error {
+		prepared = true
+		return nil
+	})
+	if err == nil {
+		t.Fatal("expected release to reject a clean requirement without an expected head")
+	}
+	if prepared {
+		t.Fatal("invalid precondition combination still ran caller preparation")
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+		t.Fatalf("invalid precondition combination did not preserve lease: %#v", state.Worktrees)
+	}
+}
+
+func TestReleaseConditional_RequireCleanRefusesDirtinessFromPreparation(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+	latePath := filepath.Join(lease.Path, "late.txt")
+
+	err = ReleaseConditional(poolDir, lease.Path, ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		ExpectedHead:    &expectedHead,
+		RequireClean:    true,
+	}, func() error {
+		return os.WriteFile(latePath, []byte("late\n"), 0o644)
+	})
+	if !errors.Is(err, ErrCleanPreconditionFailed) {
+		t.Fatalf("ReleaseConditional error = %v, want clean precondition failure", err)
+	}
+	if data, readErr := os.ReadFile(latePath); readErr != nil || string(data) != "late\n" {
+		t.Fatalf("guarded reset discarded work created during preparation: data=%q err=%v", data, readErr)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+		t.Fatalf("late dirtiness refusal did not preserve lease: %#v", state.Worktrees)
+	}
+}
+
+func TestReleaseConditional_RequireCleanRefusesUnverifiableWorktree(t *testing.T) {
+	repoDir, poolDir := setupLocalRepo(t)
+	lease, err := AcquireLeaseInfo(repoDir, poolDir, 1, nil, "integration")
+	if err != nil {
+		t.Fatalf("AcquireLeaseInfo failed: %v", err)
+	}
+	expectedHead := gitOut(t, lease.Path, "rev-parse", "HEAD")
+
+	// A truncated index makes `git status` fail outright, so cleanliness
+	// becomes unverifiable while every command the release runs first - the
+	// default-branch lookup and the HEAD comparison - keeps working, because
+	// none of them read the index.
+	gitDir := filepath.FromSlash(gitOut(t, lease.Path, "rev-parse", "--absolute-git-dir"))
+	indexPath := filepath.Join(gitDir, "index")
+	brokenIndex := []byte("not a git index")
+	if err := os.WriteFile(indexPath, brokenIndex, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dirty, err := vcs.IsDirty(lease.Path); err == nil {
+		t.Fatalf("fixture did not make cleanliness unverifiable: IsDirty = %v, <nil>", dirty)
+	}
+	workPath := filepath.Join(lease.Path, "README.md")
+	workBefore, err := os.ReadFile(workPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prepared := false
+	err = ReleaseConditional(poolDir, lease.Path, ReleasePreconditions{
+		ExpectedLeaseID: &lease.LeaseID,
+		ExpectedHead:    &expectedHead,
+		RequireClean:    true,
+	}, func() error {
+		prepared = true
+		return nil
+	})
+	if !errors.Is(err, ErrCleanPreconditionFailed) {
+		t.Fatalf("ReleaseConditional error = %v, want clean precondition failure", err)
+	}
+	// Without this, a merely dirty worktree would satisfy the sentinel too.
+	if !strings.Contains(err.Error(), "cannot verify worktree cleanliness") {
+		t.Fatalf("ReleaseConditional error = %v, want the unverifiable-cleanliness refusal", err)
+	}
+	if prepared {
+		t.Fatal("unverifiable clean release still ran caller preparation")
+	}
+	if head := gitOut(t, lease.Path, "rev-parse", "HEAD"); head != expectedHead {
+		t.Fatalf("unverifiable clean release moved HEAD from %s to %s", expectedHead, head)
+	}
+	if data, readErr := os.ReadFile(indexPath); readErr != nil || !bytes.Equal(data, brokenIndex) {
+		t.Fatalf("unverifiable clean release rewrote the index: data=%q err=%v", data, readErr)
+	}
+	if data, readErr := os.ReadFile(workPath); readErr != nil || !bytes.Equal(data, workBefore) {
+		t.Fatalf("unverifiable clean release changed worktree bytes: data=%q err=%v", data, readErr)
+	}
+	state, err := ReadState(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Worktrees) != 1 || !state.Worktrees[0].Leased || state.Worktrees[0].LeaseID != lease.LeaseID {
+		t.Fatalf("unverifiable clean refusal did not preserve lease: %#v", state.Worktrees)
 	}
 }
 

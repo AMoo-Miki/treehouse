@@ -326,13 +326,15 @@ func (b *Backend) ResetWorktree(worktreePath, branch string) error {
 	return b.ResetWorktreeToRef(worktreePath, ref, head, false)
 }
 
-// ResetWorktreeIfHead resets only when the working-copy commit still equals expectedHead.
-func (b *Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+// ResetWorktreeIfHead resets only when the working-copy commit still equals
+// expectedHead. With requireClean the guarded reset also refuses a workspace
+// whose working copy holds uncommitted changes.
+func (b *Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string, requireClean bool) error {
 	ref, err := resolveResetRef(worktreePath, branch)
 	if err != nil {
 		return err
 	}
-	return b.ResetWorktreeToRef(worktreePath, ref, expectedHead, false)
+	return b.ResetWorktreeToRef(worktreePath, ref, expectedHead, requireClean)
 }
 
 // ResetWorktreeToRef resets worktreePath to an already resolved commit.

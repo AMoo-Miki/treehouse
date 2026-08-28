@@ -344,13 +344,15 @@ func ResetWorktree(worktreePath, branch string) error {
 	return ResetWorktreeToRef(worktreePath, ref, head, false)
 }
 
-// ResetWorktreeIfHead resets only when HEAD still equals expectedHead.
-func ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
+// ResetWorktreeIfHead resets only when HEAD still equals expectedHead. With
+// requireClean the guarded reset also refuses an uncommitted-work tree, which
+// it decides under the same HEAD.lock as the HEAD comparison.
+func ResetWorktreeIfHead(worktreePath, branch, expectedHead string, requireClean bool) error {
 	ref, err := resolveResetRef(worktreePath, branch)
 	if err != nil {
 		return err
 	}
-	return ResetWorktreeToRef(worktreePath, ref, expectedHead, false)
+	return ResetWorktreeToRef(worktreePath, ref, expectedHead, requireClean)
 }
 
 // ResetWorktreeToRef resets worktreePath to an already resolved commit.
@@ -887,8 +889,8 @@ func (*Backend) Fetch(repoRoot string) error { return Fetch(repoRoot) }
 func (*Backend) ResetWorktree(worktreePath, branch string) error {
 	return ResetWorktree(worktreePath, branch)
 }
-func (*Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string) error {
-	return ResetWorktreeIfHead(worktreePath, branch, expectedHead)
+func (*Backend) ResetWorktreeIfHead(worktreePath, branch, expectedHead string, requireClean bool) error {
+	return ResetWorktreeIfHead(worktreePath, branch, expectedHead, requireClean)
 }
 func (*Backend) WorktreeHead(worktreePath string) (string, error) {
 	return WorktreeHead(worktreePath)

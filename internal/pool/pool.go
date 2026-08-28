@@ -410,13 +410,31 @@ var ErrLeasePreconditionFailed = errors.New("lease precondition failed")
 // the worktree still has the caller's expected commit.
 var ErrHeadPreconditionFailed = errors.New("head precondition failed")
 
+// ErrCleanPreconditionFailed reports that a conditional release could not
+// prove the worktree is free of uncommitted work.
+var ErrCleanPreconditionFailed = errors.New("clean precondition failed")
+
 // ReleasePreconditions optionally constrain a release to the current lease and
 // worktree commit.
 // Pointer fields distinguish an omitted condition from an expected empty value.
+// RequireClean additionally refuses to discard uncommitted work; it is only
+// meaningful together with ExpectedHead, because a release that tolerates an
+// unknown commit cannot promise anything about the tree at that commit.
 type ReleasePreconditions struct {
 	ExpectedLeaseID     *string
 	ExpectedLeaseHolder *string
 	ExpectedHead        *string
+	RequireClean        bool
+}
+
+// validateCombination rejects a precondition set that cannot mean anything,
+// as opposed to validateReleasePreconditions, which compares a set against a
+// worktree's recorded state.
+func (p ReleasePreconditions) validateCombination() error {
+	if p.RequireClean && p.ExpectedHead == nil {
+		return fmt.Errorf("release clean requirement needs an expected head")
+	}
+	return nil
 }
 
 // Release resets a managed worktree, clears its short-lived owner reservation or
@@ -429,6 +447,9 @@ func Release(poolDir, worktreePath string) error {
 // ValidateReleasePreconditions checks that a managed worktree still matches
 // the requested lease without performing any release effects.
 func ValidateReleasePreconditions(poolDir, worktreePath string, preconditions ReleasePreconditions) error {
+	if err := preconditions.validateCombination(); err != nil {
+		return err
+	}
 	return WithStateLock(poolDir, func() error {
 		state, err := ReadState(poolDir)
 		if err != nil {
@@ -448,7 +469,14 @@ func ValidateReleasePreconditions(poolDir, worktreePath string, preconditions Re
 // in an in-project pool resolves the repository ENCLOSING the pool. Its
 // reservation is still cleared so the slot is not stuck leased, and the damaged
 // slot is left for destroy; acquire refuses to reuse it.
+// RequireClean refuses instead of discarding uncommitted work: the tree is
+// checked inside the transaction before beforeReset runs, and the decisive
+// check happens again inside the guarded reset under the backend's exclusive
+// lock, so work that appears while the caller prepares is preserved too.
 func ReleaseConditional(poolDir, worktreePath string, preconditions ReleasePreconditions, beforeReset func() error) error {
+	if err := preconditions.validateCombination(); err != nil {
+		return err
+	}
 	markerless := vcs.WorktreeBackendName(worktreePath) == ""
 	branch := ""
 	if !markerless {
@@ -480,13 +508,25 @@ func ReleaseConditional(poolDir, worktreePath string, preconditions ReleasePreco
 				return fmt.Errorf("%w: worktree HEAD is %s, expected %s", ErrHeadPreconditionFailed, head, *preconditions.ExpectedHead)
 			}
 		}
+		if preconditions.RequireClean {
+			if err := requireCleanWorktree(worktreePath); err != nil {
+				return err
+			}
+		}
 		if beforeReset != nil {
 			if err := beforeReset(); err != nil {
 				return err
 			}
 		}
 		if preconditions.ExpectedHead != nil {
-			if err := vcs.ResetWorktreeIfHead(worktreePath, branch, *preconditions.ExpectedHead); err != nil {
+			err := vcs.ResetWorktreeIfHead(worktreePath, branch, *preconditions.ExpectedHead, preconditions.RequireClean)
+			if err != nil {
+				// The guarded reset decides both conditions under one lock and
+				// does not attribute its refusal, so a clean-conditioned
+				// release reports both sentinels with the backend diagnostic.
+				if preconditions.RequireClean {
+					return fmt.Errorf("%w: %w: %v", ErrHeadPreconditionFailed, ErrCleanPreconditionFailed, err)
+				}
 				return fmt.Errorf("%w: %v", ErrHeadPreconditionFailed, err)
 			}
 		} else if !markerless {
@@ -531,6 +571,21 @@ func validateReleasePreconditions(wt WorktreeEntry, preconditions ReleasePrecond
 	}
 	if preconditions.ExpectedLeaseHolder != nil && wt.LeaseHolder != *preconditions.ExpectedLeaseHolder {
 		return fmt.Errorf("%w: lease holder does not match worktree %s", ErrLeasePreconditionFailed, wt.Path)
+	}
+	return nil
+}
+
+// requireCleanWorktree fails closed when a requested clean release cannot be
+// proven: an unreadable or dirty worktree refuses before any preparation runs.
+// A markerless slot never reaches here, because a clean requirement implies an
+// expected head, which already refuses a slot with no VCS marker.
+func requireCleanWorktree(worktreePath string) error {
+	dirty, err := vcs.IsDirty(worktreePath)
+	if err != nil {
+		return fmt.Errorf("%w: cannot verify worktree cleanliness: %v", ErrCleanPreconditionFailed, err)
+	}
+	if dirty {
+		return fmt.Errorf("%w: worktree %s has uncommitted changes", ErrCleanPreconditionFailed, worktreePath)
 	}
 	return nil
 }

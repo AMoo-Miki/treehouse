@@ -19,6 +19,7 @@ var (
 	returnIfLeaseID     string
 	returnIfLeaseHolder string
 	returnIfHead        string
+	returnIfClean       bool
 )
 
 var (
@@ -39,6 +40,14 @@ var returnCmd = &cobra.Command{
 			}
 			if !cmd.Flags().Changed("if-lease-id") {
 				return fmt.Errorf("--if-head requires --if-lease-id")
+			}
+		}
+		if returnIfClean {
+			if !cmd.Flags().Changed("if-lease-id") {
+				return fmt.Errorf("--if-clean requires --if-lease-id")
+			}
+			if !cmd.Flags().Changed("if-head") {
+				return fmt.Errorf("--if-clean requires --if-head")
 			}
 		}
 
@@ -69,6 +78,7 @@ var returnCmd = &cobra.Command{
 			if cmd.Flags().Changed("if-head") {
 				preconditions.ExpectedHead = &returnIfHead
 			}
+			preconditions.RequireClean = returnIfClean
 			err = pool.ValidateReleasePreconditions(poolDir, wtPath, preconditions)
 			if err == nil {
 				err = confirmWorktreeReturn(wtPath)
@@ -104,11 +114,14 @@ func init() {
 	returnCmd.Flags().StringVar(&returnIfLeaseID, "if-lease-id", "", "Return only if the current lease has this identity")
 	returnCmd.Flags().StringVar(&returnIfLeaseHolder, "if-lease-holder", "", "Return only if the current lease has this holder")
 	returnCmd.Flags().StringVar(&returnIfHead, "if-head", "", "Return only if the worktree still has this exact commit (requires --if-lease-id)")
+	returnCmd.Flags().BoolVar(&returnIfClean, "if-clean", false, "Return only if the worktree holds no uncommitted work (requires --if-lease-id and --if-head)")
 	rootCmd.AddCommand(returnCmd)
 }
 
 func confirmWorktreeReturn(wtPath string) error {
-	if !returnForce {
+	// --if-clean turns a dirty worktree into a refusal, so there is nothing to
+	// confirm: the prompt would only invite a "yes" the release still rejects.
+	if !returnForce && !returnIfClean {
 		dirty, _ := vcs.IsDirty(wtPath)
 		if dirty {
 			ok, err := ui.Confirm("Worktree has uncommitted changes. Clean and return?", true)

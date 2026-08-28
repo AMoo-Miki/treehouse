@@ -705,6 +705,55 @@ func TestResetWorktreeToRefDiscardsDirtyWithoutRequireClean(t *testing.T) {
 	}
 }
 
+func TestResetWorktreeIfHeadRequireCleanRefusesUncommittedWork(t *testing.T) {
+	wtPath, _, head := setupSafeResetWorktree(t)
+	scratch := filepath.Join(wtPath, "scratch.txt")
+	if err := os.WriteFile(scratch, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := ResetWorktreeIfHead(wtPath, "main", head, true)
+	if err == nil {
+		t.Fatal("expected ResetWorktreeIfHead with requireClean to refuse a dirty worktree")
+	}
+	if !strings.Contains(err.Error(), "became dirty after safety check") {
+		t.Fatalf("expected dirty refusal, got %v", err)
+	}
+	got, err := runGit(wtPath, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("resolve preserved HEAD: %v", err)
+	}
+	if got != head {
+		t.Fatalf("expected HEAD %s preserved, got %s", head, got)
+	}
+	contents, err := os.ReadFile(scratch)
+	if err != nil || string(contents) != "keep\n" {
+		t.Fatalf("expected uncommitted work preserved: contents=%q err=%v", contents, err)
+	}
+}
+
+func TestResetWorktreeIfHeadWithoutRequireCleanDiscardsUncommittedWork(t *testing.T) {
+	wtPath, resetRef, head := setupSafeResetWorktree(t)
+	scratch := filepath.Join(wtPath, "scratch.txt")
+	if err := os.WriteFile(scratch, []byte("discard\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ResetWorktreeIfHead(wtPath, "main", head, false); err != nil {
+		t.Fatalf("ResetWorktreeIfHead without requireClean: %v", err)
+	}
+	got, err := runGit(wtPath, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatalf("resolve reset HEAD: %v", err)
+	}
+	if got != resetRef {
+		t.Fatalf("reset targeted %s, want %s", got, resetRef)
+	}
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatal("expected the legacy conditional return to discard uncommitted work")
+	}
+}
+
 func setupSafeResetWorktree(t *testing.T) (wtPath, resetRef, head string) {
 	t.Helper()
 	base := t.TempDir()

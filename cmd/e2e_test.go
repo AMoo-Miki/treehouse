@@ -898,6 +898,134 @@ func TestReturnConditionalExpectedHeadLifecycle(t *testing.T) {
 	}
 }
 
+func TestReturnIfCleanRefusesUncommittedWork(t *testing.T) {
+	cases := []struct {
+		name    string
+		file    string
+		content string
+		stage   bool
+	}{
+		{name: "untracked", file: "scratch.txt", content: "keep\n"},
+		{name: "tracked modification", file: "README.md", content: "changed\n"},
+		{name: "staged addition", file: "staged.txt", content: "keep\n", stage: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repoDir, homeDir := setupTestRepo(t)
+			lease := acquireLeaseJSON(t, repoDir, homeDir, "integration")
+			statePath := filepath.Join(filepath.Dir(filepath.Dir(lease.Path)), "treehouse-state.json")
+
+			if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("built\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			gitCmd(t, lease.Path, "add", "result.txt")
+			gitCmd(t, lease.Path, "commit", "-m", "build result")
+			resultSHA := gitCmd(t, lease.Path, "rev-parse", "HEAD")
+
+			dirtyPath := filepath.Join(lease.Path, tc.file)
+			if err := os.WriteFile(dirtyPath, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stage {
+				gitCmd(t, lease.Path, "add", tc.file)
+			}
+			stateBefore, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force",
+				"--if-lease-id", lease.LeaseID, "--if-head", resultSHA, "--if-clean", lease.Path)
+			if code == 0 || !strings.Contains(stderr, "clean precondition failed") {
+				t.Fatalf("--if-clean should refuse uncommitted work, code=%d stderr=%q", code, stderr)
+			}
+
+			if data, err := os.ReadFile(dirtyPath); err != nil || string(data) != tc.content {
+				t.Fatalf("refused return lost uncommitted work: data=%q err=%v", data, err)
+			}
+			if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head != resultSHA {
+				t.Fatalf("refused return moved HEAD from %s to %s", resultSHA, head)
+			}
+			stateAfter, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(stateAfter, stateBefore) {
+				t.Fatalf("refused return mutated state:\nbefore: %s\nafter: %s", stateBefore, stateAfter)
+			}
+			statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status", "--json")
+			if code != 0 {
+				t.Fatalf("status after refused return failed (code %d): %s", code, statusErr)
+			}
+			if !strings.Contains(statusOut, lease.LeaseID) || !strings.Contains(statusOut, `"status":"leased"`) {
+				t.Fatalf("refused return did not preserve lease: %s", statusOut)
+			}
+		})
+	}
+}
+
+func TestReturnIfCleanReleasesCleanWorktree(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+	lease := acquireLeaseJSON(t, repoDir, homeDir, "integration")
+
+	if err := os.WriteFile(filepath.Join(lease.Path, "result.txt"), []byte("built\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(t, lease.Path, "add", "result.txt")
+	gitCmd(t, lease.Path, "commit", "-m", "build result")
+	resultSHA := gitCmd(t, lease.Path, "rev-parse", "HEAD")
+
+	_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force",
+		"--if-lease-id", lease.LeaseID, "--if-head", resultSHA, "--if-clean", lease.Path)
+	if code != 0 || !strings.Contains(stderr, "Worktree returned to pool") {
+		t.Fatalf("clean conditional return failed, code=%d stderr=%q", code, stderr)
+	}
+	if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head == resultSHA {
+		t.Fatalf("successful --if-clean return did not reset result commit %s", resultSHA)
+	}
+	statusOut, statusErr, code := runTreehouse(t, repoDir, homeDir, nil, "status")
+	if code != 0 {
+		t.Fatalf("status after return failed (code %d): %s", code, statusErr)
+	}
+	if !strings.Contains(statusOut, "available") {
+		t.Fatalf("expected released worktree to be available, got status:\n%s", statusOut)
+	}
+}
+
+func TestReturnIfCleanRequiresLeaseAndHeadConditions(t *testing.T) {
+	repoDir, homeDir := setupTestRepo(t)
+	lease := acquireLeaseJSON(t, repoDir, homeDir, "integration")
+	statePath := filepath.Join(filepath.Dir(filepath.Dir(lease.Path)), "treehouse-state.json")
+	headSHA := gitCmd(t, lease.Path, "rev-parse", "HEAD")
+
+	sentinel := filepath.Join(lease.Path, "must-survive-refusal.txt")
+	if err := os.WriteFile(sentinel, []byte("preserve\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stateBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, stderr, code := runTreehouse(t, repoDir, homeDir, nil, "return", "--force", "--if-clean", lease.Path)
+	if code == 0 || !strings.Contains(stderr, "--if-clean requires --if-lease-id") {
+		t.Fatalf("--if-clean without lease identity should fail, code=%d stderr=%q", code, stderr)
+	}
+	assertReturnRefusalDidNotMutate(t, statePath, stateBefore, sentinel)
+
+	_, stderr, code = runTreehouse(t, repoDir, homeDir, nil, "return", "--force",
+		"--if-lease-id", lease.LeaseID, "--if-clean", lease.Path)
+	if code == 0 || !strings.Contains(stderr, "--if-clean requires --if-head") {
+		t.Fatalf("--if-clean without an expected commit should fail, code=%d stderr=%q", code, stderr)
+	}
+	assertReturnRefusalDidNotMutate(t, statePath, stateBefore, sentinel)
+
+	if head := gitCmd(t, lease.Path, "rev-parse", "HEAD"); head != headSHA {
+		t.Fatalf("invalid flag combination moved HEAD from %s to %s", headSHA, head)
+	}
+}
+
 func TestReturnConditionalDirtyPromptDoesNotHoldPoolLock(t *testing.T) {
 	repoDir, homeDir := setupTestRepo(t)
 	lease := acquireLeaseJSON(t, repoDir, homeDir, "holder-A")

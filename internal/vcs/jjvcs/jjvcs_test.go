@@ -366,6 +366,50 @@ func TestResetWorktreeToRefRefusesWhenDirtyAfterSafetyCheck(t *testing.T) {
 	}
 }
 
+func TestResetWorktreeIfHeadRequireCleanRefusesUncommittedWork(t *testing.T) {
+	requireJJ(t)
+	repoDir := newLocalRepo(t)
+	wtPath := addWorkspace(t, repoDir)
+
+	b := New()
+	safe, _, head, err := b.IsWorktreeSafeToReset(wtPath, "main")
+	if err != nil {
+		t.Fatalf("IsWorktreeSafeToReset: %v", err)
+	}
+	if !safe {
+		t.Fatal("expected fresh workspace to be safe to reset")
+	}
+
+	// Snapshotting a dirtied tree amends @ in place, so the refusal is
+	// asserted through the identity jj does preserve: change, parent, bytes.
+	changeBefore := strings.TrimSpace(mustJJ(t, wtPath, "log", "-r", "@", "--no-graph", "-T", "change_id"))
+	parentBefore := strings.TrimSpace(mustJJ(t, wtPath, "log", "-r", "@-", "--no-graph", "-T", "commit_id"))
+
+	scratch := filepath.Join(wtPath, "scratch.txt")
+	writeFile(t, scratch, "keep\n")
+
+	err = b.ResetWorktreeIfHead(wtPath, "main", head, true)
+	if err == nil {
+		t.Fatal("expected ResetWorktreeIfHead with requireClean to refuse a dirty workspace")
+	}
+	if !strings.Contains(err.Error(), "became dirty after safety check") {
+		t.Fatalf("expected dirty refusal, got %v", err)
+	}
+
+	changeAfter := strings.TrimSpace(mustJJ(t, wtPath, "log", "-r", "@", "--no-graph", "-T", "change_id"))
+	if changeAfter != changeBefore {
+		t.Fatalf("expected working-copy change %s preserved, got %s", changeBefore, changeAfter)
+	}
+	parentAfter := strings.TrimSpace(mustJJ(t, wtPath, "log", "-r", "@-", "--no-graph", "-T", "commit_id"))
+	if parentAfter != parentBefore {
+		t.Fatalf("expected parent %s preserved, got %s", parentBefore, parentAfter)
+	}
+	contents, err := os.ReadFile(scratch)
+	if err != nil || string(contents) != "keep\n" {
+		t.Fatalf("expected uncommitted work preserved: contents=%q err=%v", contents, err)
+	}
+}
+
 func TestIsHeadMergedIntoRef(t *testing.T) {
 	requireJJ(t)
 	repoDir := newLocalRepo(t)
