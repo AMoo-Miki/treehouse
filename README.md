@@ -484,3 +484,8 @@ make dist           # Cross-compile for all platforms
 make install        # Install to $GOPATH/bin or /usr/local/bin
 make clean          # Remove build artifacts
 ```
+
+After CI succeeds for a push to `main`, the release workflow derives the next
+SemVer from Conventional Commits and publishes the six platform archives plus
+checksums directly. It does not create a separate release PR. A manual workflow
+dispatch repairs the assets for an already tagged `main` commit.

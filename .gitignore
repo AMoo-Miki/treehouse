@@ -18,6 +18,7 @@ Thumbs.db
 
 # Test
 coverage.out
+__pycache__/
 .no-mistakes/evidence/
 
 # Local agent session logs (written by Claude Code hooks)

@@ -16,7 +16,7 @@
     , ...
     }:
     let
-      version = "2.3.0"; # x-release-please-version
+      version = "2.3.0";
       systems = [
         "aarch64-darwin"
         "x86_64-darwin"
@@ -38,14 +38,8 @@
             ldflags = [
               "-X main.version=v${version}"
             ];
-            # python3 is required by .github/scripts/no-mistakes-gate.sh,
-            # which the test suite (TestNoMistakesGateDecisions) executes via
-            # bash to parse pipeline attestation JSON. Without it the gate
-            # falls through to the wrong error path and tests fail in the
-            # Nix sandbox.
             nativeCheckInputs = [
               pkgs.git
-              pkgs.python3
             ];
             # The cmd/ package's e2e tests (cmd/e2e_test.go) build the
             # treehouse binary, create git repos with bare remotes, and
